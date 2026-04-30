@@ -22,6 +22,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -766,6 +767,36 @@ async def get_sessions(limit: int = 20, offset: int = 0):
         raise HTTPException(status_code=500, detail="Internal server error")
 
 
+@app.post("/api/sessions")
+async def create_session_endpoint(body: dict):
+    try:
+        from hermes_state import SessionDB
+        db = SessionDB()
+        try:
+            title = body.get("title")
+            source = str(body.get("source") or "api_server").strip() or "api_server"
+            model = body.get("model")
+            system_prompt = body.get("system_prompt")
+            session_id = f"sess_{uuid.uuid4().hex}"
+            db.create_session(
+                session_id=session_id,
+                source=source,
+                model=model,
+                system_prompt=system_prompt,
+            )
+            if title is not None:
+                db.set_session_title(session_id, str(title))
+            session = db.get_session(session_id)
+            return {"session": session}
+        finally:
+            db.close()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        _log.exception("POST /api/sessions failed")
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
 @app.get("/api/sessions/search")
 async def search_sessions(q: str = "", limit: int = 20):
     """Full-text search across session message content using FTS5."""
@@ -1004,6 +1035,12 @@ def get_model_options():
         raise HTTPException(status_code=500, detail="Failed to list model options")
 
 
+@app.get("/api/available-models")
+def get_available_models():
+    """Alias for /api/model/options — used by relay bootstrap compatibility."""
+    return get_model_options()
+
+
 @app.get("/api/model/auxiliary")
 def get_auxiliary_models():
     """Return current auxiliary task assignments.
@@ -1196,6 +1233,17 @@ async def update_config(body: ConfigUpdate):
         return {"ok": True}
     except Exception:
         _log.exception("PUT /api/config failed")
+        raise HTTPException(status_code=500, detail="Internal server error")
+
+
+@app.patch("/api/config")
+async def patch_config(body: ConfigUpdate):
+    """PATCH alias for PUT /api/config — used by relay bootstrap compatibility."""
+    try:
+        save_config(_denormalize_config_from_web(body.config))
+        return {"ok": True}
+    except Exception:
+        _log.exception("PATCH /api/config failed")
         raise HTTPException(status_code=500, detail="Internal server error")
 
 
@@ -2199,6 +2247,156 @@ async def delete_session_endpoint(session_id: str):
         db.close()
 
 
+@app.patch("/api/sessions/{session_id}")
+async def update_session_endpoint(session_id: str, body: dict):
+    from hermes_state import SessionDB
+    db = SessionDB()
+    try:
+        if db.get_session(session_id) is None:
+            raise HTTPException(status_code=404, detail="Session not found")
+        if "title" in body:
+            db.set_session_title(session_id, body.get("title"))
+        if "system_prompt" in body:
+            db.update_system_prompt(session_id, body.get("system_prompt"))
+        if "end_reason" in body:
+            db.end_session(session_id, str(body.get("end_reason") or "updated"))
+        session = db.get_session(session_id)
+        return {"session": session}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        _log.exception("PATCH /api/sessions/%s failed", session_id)
+        raise HTTPException(status_code=500, detail=str(exc))
+    finally:
+        db.close()
+
+
+@app.post("/api/sessions/{session_id}/fork")
+async def fork_session_endpoint(session_id: str):
+    from hermes_state import SessionDB
+    db = SessionDB()
+    try:
+        original = db.get_session(session_id)
+        if original is None:
+            raise HTTPException(status_code=404, detail="Session not found")
+        forked_id = f"sess_{uuid.uuid4().hex}"
+        db.create_session(
+            session_id=forked_id,
+            source=original.get("source") or "api_server",
+            model=original.get("model"),
+            system_prompt=original.get("system_prompt"),
+            user_id=original.get("user_id"),
+            parent_session_id=session_id,
+        )
+        for message in db.get_messages(session_id):
+            db.append_message(
+                session_id=forked_id,
+                role=message.get("role"),
+                content=message.get("content"),
+                tool_name=message.get("tool_name"),
+                tool_calls=message.get("tool_calls"),
+                tool_call_id=message.get("tool_call_id"),
+                token_count=message.get("token_count"),
+                finish_reason=message.get("finish_reason"),
+                reasoning=message.get("reasoning"),
+            )
+        session = db.get_session(forked_id)
+        return {"session": session, "forked_from": session_id}
+    except Exception as exc:
+        _log.exception("POST /api/sessions/%s/fork failed", session_id)
+        raise HTTPException(status_code=500, detail=str(exc))
+    finally:
+        db.close()
+
+
+# ---------------------------------------------------------------------------
+# Memory endpoints (relay bootstrap compatibility)
+# ---------------------------------------------------------------------------
+
+
+def _get_memory_store():
+    try:
+        from tools.memory_tool import MemoryStore, get_memory_dir
+        store = MemoryStore()
+        store.load_from_disk()
+        return store
+    except Exception:
+        _log.exception("MemoryStore unavailable")
+        return None
+
+
+@app.get("/api/memory")
+async def get_memory(target: str = "all"):
+    if target not in {"all", "memory", "user"}:
+        raise HTTPException(status_code=400, detail="target must be one of: all, memory, user")
+    store = _get_memory_store()
+    if store is None:
+        raise HTTPException(status_code=503, detail="MemoryStore unavailable in this hermes-agent install")
+    targets = []
+    if target in {"all", "memory"}:
+        targets.append({
+            "target": "memory",
+            "entries": store.memory_entries,
+            "entry_count": len(store.memory_entries),
+        })
+    if target in {"all", "user"}:
+        targets.append({
+            "target": "user",
+            "entries": store.user_entries,
+            "entry_count": len(store.user_entries),
+        })
+    return {"targets": targets}
+
+
+@app.post("/api/memory")
+async def add_memory(body: dict):
+    target = str(body.get("target") or "").strip().lower()
+    content = str(body.get("content") or "")
+    if target not in {"memory", "user"}:
+        raise HTTPException(status_code=400, detail="target must be 'memory' or 'user'")
+    store = _get_memory_store()
+    if store is None:
+        raise HTTPException(status_code=503, detail="MemoryStore unavailable in this hermes-agent install")
+    result = store.add(target, content)
+    status = 200 if result.get("success") else 400
+    if status == 400:
+        raise HTTPException(status_code=400, detail=result)
+    return result
+
+
+@app.patch("/api/memory")
+async def replace_memory(body: dict):
+    target = str(body.get("target") or "").strip().lower()
+    old_text = str(body.get("old_text") or "")
+    content = str(body.get("content") or "")
+    if target not in {"memory", "user"}:
+        raise HTTPException(status_code=400, detail="target must be 'memory' or 'user'")
+    store = _get_memory_store()
+    if store is None:
+        raise HTTPException(status_code=503, detail="MemoryStore unavailable in this hermes-agent install")
+    result = store.replace(target, old_text, content)
+    status = 200 if result.get("success") else 400
+    if status == 400:
+        raise HTTPException(status_code=400, detail=result)
+    return result
+
+
+@app.delete("/api/memory")
+async def delete_memory(body: dict):
+    target = str(body.get("target") or "").strip().lower()
+    old_text = str(body.get("old_text") or "")
+    if target not in {"memory", "user"}:
+        raise HTTPException(status_code=400, detail="target must be 'memory' or 'user'")
+    store = _get_memory_store()
+    if store is None:
+        raise HTTPException(status_code=503, detail="MemoryStore unavailable in this hermes-agent install")
+    result = store.remove(target, old_text)
+    status = 200 if result.get("success") else 400
+    if status == 400:
+        raise HTTPException(status_code=400, detail=result)
+    return result
+
+
 # ---------------------------------------------------------------------------
 # Log viewer endpoint
 # ---------------------------------------------------------------------------
@@ -2612,6 +2810,16 @@ async def get_skills():
     for s in skills:
         s["enabled"] = s["name"] not in disabled
     return skills
+
+
+@app.get("/api/skills/{name}")
+async def get_skill(name: str):
+    from tools.skills_tool import _find_all_skills
+    skills = _find_all_skills(skip_disabled=True)
+    for s in skills:
+        if s.get("name") == name:
+            return s
+    raise HTTPException(status_code=404, detail="Skill not found")
 
 
 @app.put("/api/skills/toggle")

@@ -1030,15 +1030,23 @@ def _install_neutts_deps() -> bool:
     print_info("This will also download the TTS model (~300MB) on first use.")
     print()
     try:
-        subprocess.run(
-            [sys.executable, "-m", "pip", "install", "-U", "neutts[all]", "--quiet"],
-            check=True, timeout=300,
-        )
+        import shutil
+        uv_bin = shutil.which("uv")
+        if uv_bin:
+            subprocess.run(
+                [uv_bin, "pip", "install", "--python", sys.executable, "-U", "neutts[all]"],
+                check=True, timeout=300,
+            )
+        else:
+            subprocess.run(
+                [sys.executable, "-m", "pip", "install", "-U", "neutts[all]", "--quiet"],
+                check=True, timeout=300,
+            )
         print_success("neutts installed successfully")
         return True
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
         print_error(f"Failed to install neutts: {e}")
-        print_info("Try manually: python -m pip install -U neutts[all]")
+        print_info("Try manually: uv pip install -U neutts[all]  (or python -m pip install -U neutts[all])")
         return False
 
 
@@ -1055,15 +1063,23 @@ def _install_kittentts_deps() -> bool:
     print_info("Installing kittentts Python package (~25-80MB model downloaded on first use)...")
     print()
     try:
-        subprocess.run(
-            [sys.executable, "-m", "pip", "install", "-U", wheel_url, "soundfile", "--quiet"],
-            check=True, timeout=300,
-        )
+        import shutil
+        uv_bin = shutil.which("uv")
+        if uv_bin:
+            subprocess.run(
+                [uv_bin, "pip", "install", "--python", sys.executable, "-U", wheel_url, "soundfile"],
+                check=True, timeout=300,
+            )
+        else:
+            subprocess.run(
+                [sys.executable, "-m", "pip", "install", "-U", wheel_url, "soundfile", "--quiet"],
+                check=True, timeout=300,
+            )
         print_success("kittentts installed successfully")
         return True
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
         print_error(f"Failed to install kittentts: {e}")
-        print_info(f"Try manually: python -m pip install -U '{wheel_url}' soundfile")
+        print_info(f"Try manually: uv pip install -U '{wheel_url}' soundfile  (or python -m pip install -U '{wheel_url}' soundfile)")
         return False
 
 
