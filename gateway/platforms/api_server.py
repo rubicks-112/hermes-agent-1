@@ -2434,6 +2434,199 @@ class APIServerAdapter(BasePlatformAdapter):
 
         return _callback
 
+    async def _handle_session_chat_stream(self, request: "web.Request") -> "web.Response":
+        """POST /api/sessions/{session_id}/chat/stream — Hermes-native SSE chat.
+
+        Emits events in the format expected by the Hermes Android app's
+        ``sendChatStream`` (sessions mode):
+          - ``message.started``
+          - ``assistant.delta``
+          - ``tool.started`` / ``tool.completed``
+          - ``assistant.completed``
+          - ``run.completed``
+        """
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+
+        session_id = request.match_info["session_id"]
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response(_openai_error("Invalid JSON"), status=400)
+
+        message = body.get("message", "")
+        if not message:
+            return web.json_response(_openai_error("Empty message"), status=400)
+
+        system_message = body.get("system_message") or body.get("profile")
+
+        # Load conversation history from session DB
+        conversation_history: List[Dict[str, str]] = []
+        db = self._ensure_session_db()
+        if db is not None:
+            try:
+                conversation_history = list(db.get_messages_as_conversation(session_id))
+            except Exception as e:
+                logger.debug("Failed to load session history for %s: %s", session_id, e)
+
+        loop = asyncio.get_running_loop()
+        q: "asyncio.Queue[Optional[Dict]]" = asyncio.Queue()
+        agent_ref: List[Any] = [None]
+
+        def _on_delta(delta: Optional[str]) -> None:
+            if delta is not None:
+                try:
+                    loop.call_soon_threadsafe(q.put_nowait, {
+                        "event": "assistant.delta",
+                        "session_id": session_id,
+                        "timestamp": time.time(),
+                        "delta": delta,
+                    })
+                except Exception:
+                    pass
+
+        def _on_tool_start(tool_call_id: str, function_name: str, function_args: Any) -> None:
+            try:
+                loop.call_soon_threadsafe(q.put_nowait, {
+                    "event": "tool.started",
+                    "session_id": session_id,
+                    "timestamp": time.time(),
+                    "tool_name": function_name,
+                    "call_id": tool_call_id,
+                    "args": function_args or {},
+                })
+            except Exception:
+                pass
+
+        def _on_tool_complete(tool_call_id: str, function_name: str, function_args: Any, function_result: Any) -> None:
+            try:
+                loop.call_soon_threadsafe(q.put_nowait, {
+                    "event": "tool.completed",
+                    "session_id": session_id,
+                    "timestamp": time.time(),
+                    "tool_name": function_name,
+                    "call_id": tool_call_id,
+                    "result_preview": str(function_result)[:500] if function_result else "",
+                })
+            except Exception:
+                pass
+
+        async def _run_and_close() -> None:
+            try:
+                agent = self._create_agent(
+                    ephemeral_system_prompt=system_message or None,
+                    session_id=session_id,
+                    stream_delta_callback=_on_delta,
+                    tool_start_callback=_on_tool_start,
+                    tool_complete_callback=_on_tool_complete,
+                )
+                agent_ref[0] = agent
+
+                def _run_sync():
+                    r = agent.run_conversation(
+                        user_message=message,
+                        conversation_history=conversation_history,
+                        task_id="default",
+                    )
+                    u = {
+                        "input_tokens": getattr(agent, "session_prompt_tokens", 0) or 0,
+                        "output_tokens": getattr(agent, "session_completion_tokens", 0) or 0,
+                        "total_tokens": getattr(agent, "session_total_tokens", 0) or 0,
+                    }
+                    return r, u
+
+                result, usage = await asyncio.get_running_loop().run_in_executor(None, _run_sync)
+                final_response = result.get("final_response", "") if isinstance(result, dict) else ""
+                q.put_nowait({
+                    "event": "assistant.completed",
+                    "session_id": session_id,
+                    "timestamp": time.time(),
+                    "content": final_response,
+                    "usage": usage,
+                })
+                q.put_nowait({
+                    "event": "run.completed",
+                    "session_id": session_id,
+                    "timestamp": time.time(),
+                    "output": final_response,
+                    "usage": usage,
+                })
+            except asyncio.CancelledError:
+                q.put_nowait({
+                    "event": "run.completed",
+                    "session_id": session_id,
+                    "timestamp": time.time(),
+                    "interrupted": True,
+                })
+                raise
+            except Exception as exc:
+                logger.exception("[api_server] session chat stream %s failed", session_id)
+                q.put_nowait({
+                    "event": "run.completed",
+                    "session_id": session_id,
+                    "timestamp": time.time(),
+                    "error": str(exc),
+                })
+            finally:
+                q.put_nowait(None)
+
+        task = asyncio.create_task(_run_and_close())
+        try:
+            self._background_tasks.add(task)
+        except TypeError:
+            pass
+        if hasattr(task, "add_done_callback"):
+            task.add_done_callback(self._background_tasks.discard)
+
+        # Emit message.started before streaming begins
+        msg_id = f"msg_{uuid.uuid4().hex[:16]}"
+        await q.put({
+            "event": "message.started",
+            "session_id": session_id,
+            "timestamp": time.time(),
+            "message": {"id": msg_id},
+        })
+
+        sse_headers = {
+            "Content-Type": "text/event-stream",
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        }
+        origin = request.headers.get("Origin", "")
+        cors = self._cors_headers_for_origin(origin) if origin else None
+        if cors:
+            sse_headers.update(cors)
+        response = web.StreamResponse(status=200, headers=sse_headers)
+        await response.prepare(request)
+
+        try:
+            while True:
+                try:
+                    event = await asyncio.wait_for(q.get(), timeout=30.0)
+                except asyncio.TimeoutError:
+                    await response.write(b": keepalive\n\n")
+                    continue
+                if event is None:
+                    await response.write(b": stream closed\n\n")
+                    break
+                payload = f"data: {json.dumps(event)}\n\n"
+                await response.write(payload.encode())
+        except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, OSError):
+            agent = agent_ref[0]
+            if agent is not None:
+                try:
+                    agent.interrupt("SSE client disconnected")
+                except Exception:
+                    pass
+            if not task.done():
+                task.cancel()
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):
+                    pass
+        return response
+
     async def _handle_runs(self, request: "web.Request") -> "web.Response":
         """POST /v1/runs — start an agent run, return run_id immediately."""
         auth_err = self._check_auth(request)
@@ -2844,6 +3037,8 @@ class APIServerAdapter(BasePlatformAdapter):
             self._app.router.add_get("/v1/runs/{run_id}", self._handle_get_run)
             self._app.router.add_get("/v1/runs/{run_id}/events", self._handle_run_events)
             self._app.router.add_post("/v1/runs/{run_id}/stop", self._handle_stop_run)
+            # Session-based chat streaming (Hermes Android app preferred path)
+            self._app.router.add_post("/api/sessions/{session_id}/chat/stream", self._handle_session_chat_stream)
             # Start background sweep to clean up orphaned (unconsumed) run streams
             sweep_task = asyncio.create_task(self._sweep_orphaned_runs())
             try:
