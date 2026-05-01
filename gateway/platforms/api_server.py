@@ -2620,6 +2620,8 @@ class APIServerAdapter(BasePlatformAdapter):
                 self._active_run_agents.pop(run_id, None)
                 self._active_run_tasks.pop(run_id, None)
 
+        stream = bool(body.get("stream", False))
+
         task = asyncio.create_task(_run_and_close())
         self._active_run_tasks[run_id] = task
         try:
@@ -2628,6 +2630,50 @@ class APIServerAdapter(BasePlatformAdapter):
             pass
         if hasattr(task, "add_done_callback"):
             task.add_done_callback(self._background_tasks.discard)
+
+        if stream:
+            # Direct SSE streaming — used by mobile clients that expect a
+            # single-request streaming path (same shape as /v1/responses).
+            sse_headers = {
+                "Content-Type": "text/event-stream",
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+            }
+            origin = request.headers.get("Origin", "")
+            cors = self._cors_headers_for_origin(origin) if origin else None
+            if cors:
+                sse_headers.update(cors)
+            response = web.StreamResponse(status=200, headers=sse_headers)
+            await response.prepare(request)
+            try:
+                while True:
+                    try:
+                        event = await asyncio.wait_for(q.get(), timeout=30.0)
+                    except asyncio.TimeoutError:
+                        await response.write(b": keepalive\n\n")
+                        continue
+                    if event is None:
+                        await response.write(b": stream closed\n\n")
+                        break
+                    payload = f"data: {json.dumps(event)}\n\n"
+                    await response.write(payload.encode())
+            except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, OSError):
+                agent = self._active_run_agents.get(run_id)
+                if agent is not None:
+                    try:
+                        agent.interrupt("SSE client disconnected")
+                    except Exception:
+                        pass
+                if not task.done():
+                    task.cancel()
+                    try:
+                        await task
+                    except (asyncio.CancelledError, Exception):
+                        pass
+            finally:
+                self._run_streams.pop(run_id, None)
+                self._run_streams_created.pop(run_id, None)
+            return response
 
         return web.json_response({"run_id": run_id, "status": "started"}, status=202)
 
